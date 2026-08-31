@@ -770,6 +770,57 @@ def call_ollama_title_metadata(
     return parsed.get("fields", [])
 
 
+def _polygon_to_base_orientation(
+    polygon: list, rotation: int, base_width: int, base_height: int
+) -> list[list[float]]:
+    points = []
+    for point in polygon:
+        rotated_x, rotated_y = map(float, point[:2])
+        if rotation == 90:
+            x, y = base_width - rotated_y, rotated_x
+        elif rotation == 270:
+            x, y = rotated_y, base_height - rotated_x
+        else:
+            x, y = rotated_x, rotated_y
+        points.append(
+            [
+                min(max(x, 0.0), float(base_width)),
+                min(max(y, 0.0), float(base_height)),
+            ]
+        )
+    return points
+
+
+def _merge_multidirection_records(records: list[dict]) -> list[dict]:
+    kept: list[dict] = []
+    ordered = sorted(
+        records,
+        key=lambda item: float(item.get("confidence") or 0.0),
+        reverse=True,
+    )
+    for record in ordered:
+        box = record_box(record)
+        if box is None:
+            continue
+        duplicate = False
+        for existing in kept:
+            existing_box = record_box(existing)
+            if existing_box is None:
+                continue
+            same_text = str(record.get("text", "")).replace(" ", "") == str(
+                existing.get("text", "")
+            ).replace(" ", "")
+            if bbox_iou(list(box), list(existing_box)) >= (0.18 if same_text else 0.45):
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(record)
+    kept.sort(key=lambda item: (record_box(item) or (0, 0, 0, 0))[1::-1])
+    for index, record in enumerate(kept, start=1):
+        record["id"] = f"text_{index:03d}"
+    return kept
+
+
 def run_layout_ocr(image_bytes: bytes, bbox: list[int], scale: float, rotation: int) -> dict:
     source = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     x1, y1, x2, y2 = bbox
@@ -779,20 +830,37 @@ def run_layout_ocr(image_bytes: bytes, bbox: list[int], scale: float, rotation: 
             (max(1, round(crop.width * scale)), max(1, round(crop.height * scale))),
             Image.Resampling.BICUBIC,
         )
-    if rotation:
-        crop = crop.rotate(rotation, expand=True, fillcolor="white")
-    working = np.asarray(crop)
-    predictions = get_ocr_engine().predict(working)
+    base_crop = crop
     records = []
-    for prediction in predictions:
-        records.extend(normalize_ocr_prediction(prediction))
+    rotations = [0, 90, 270] if rotation == -1 else [rotation]
+    for pass_rotation in rotations:
+        working_crop = (
+            base_crop.rotate(pass_rotation, expand=True, fillcolor="white")
+            if pass_rotation
+            else base_crop
+        )
+        predictions = get_ocr_engine().predict(np.asarray(working_crop))
+        pass_records = []
+        for prediction in predictions:
+            pass_records.extend(normalize_ocr_prediction(prediction))
+        for record in pass_records:
+            record["polygon"] = _polygon_to_base_orientation(
+                record.get("polygon") or [],
+                pass_rotation,
+                base_crop.width,
+                base_crop.height,
+            )
+            record["detected_rotation"] = pass_rotation
+        records.extend(pass_records)
+    records = _merge_multidirection_records(records)
     records, rejected_records = filter_ocr_false_positives(records)
     preview = io.BytesIO()
-    crop.save(preview, format="PNG")
+    base_crop.save(preview, format="PNG")
     return {
         "bbox": bbox,
         "scale": scale,
-        "rotation": rotation,
+        "rotation": 0,
+        "ocr_rotations": rotations,
         "preview_png": preview.getvalue(),
         "records": records,
         "rejected_records": rejected_records,
@@ -2628,8 +2696,13 @@ elif st.session_state.stage == "OCR":
             "OCR 확대 배율", [1.0, 1.5, 2.0, 3.0], index=2, key="ocr_scale"
         )
         ocr_rotation = st.selectbox(
-            "문자 방향 보정", [0, 90, 270],
-            format_func=lambda angle: "회전 없음" if angle == 0 else f"{angle}° 회전",
+            "문자 방향",
+            [-1, 0, 90, 270],
+            format_func=lambda angle: (
+                "자동 · 가로와 세로 모두 인식"
+                if angle == -1
+                else ("가로만" if angle == 0 else f"{angle}° 방향만")
+            ),
             key="ocr_rotation",
         )
         run_ocr_clicked = st.button(
