@@ -2,8 +2,7 @@ numpy
 opencv-python
 pillow
 ezdxf
-openai
-python-dotenv
+pandas
 streamlit
 streamlit-drawable-canvas
 paddleocr

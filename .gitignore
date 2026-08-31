@@ -5,3 +5,9 @@
 __pycache__/
 outputs/
 *.pyc
+.vscode/
+02_vlm_relations.py
+03_generate_dxf.py
+04_generate_sample3_dxf.py
+06_merge_view_ocr.py
+07_analyze_views_vlm.py
