@@ -1,0 +1,7 @@
+.venv/
+.cache*/
+.user_ocr_cache/
+.env
+__pycache__/
+outputs/
+*.pyc

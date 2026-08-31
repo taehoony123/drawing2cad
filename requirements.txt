@@ -1,0 +1,11 @@
+numpy
+opencv-python
+pillow
+ezdxf
+openai
+python-dotenv
+streamlit
+streamlit-drawable-canvas
+paddleocr
+paddlepaddle
+PyMuPDF
