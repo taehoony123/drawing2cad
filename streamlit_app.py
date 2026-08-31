@@ -2128,7 +2128,7 @@ def update_layouts_from_canvas(
 
 def commit_pending_layout_changes() -> bool:
     pending = st.session_state.get("pending_canvas_drawing")
-    if pending is None or "objects" not in pending:
+    if not pending or not pending.get("objects"):
         return False
     stored_scale = pending.get("scale")
     if stored_scale is None:
@@ -2232,7 +2232,10 @@ def render_layout_canvas_editor(
             for obj in canvas_result.json_data["objects"]
             if obj.get("type") == "rect"
         ]
-        if canvas_objects_have_changes(canvas_objects, scale):
+        # The legacy canvas briefly emits an empty object list while another
+        # component triggers a rerun. Never treat that transient state as a
+        # request to delete every detected layout; deletion has its own tool.
+        if canvas_objects and canvas_objects_have_changes(canvas_objects, scale):
             new_signature = canvas_objects_signature(canvas_objects, scale)
             if new_signature != st.session_state.pending_canvas_signature:
                 st.session_state.pending_canvas_drawing = {
@@ -2402,9 +2405,7 @@ if st.session_state.stage == "업로드":
 elif st.session_state.stage == "레이아웃":
     st.subheader("레이아웃 검토")
     st.caption(
-        "파란/보라 박스는 투상도, 주황 박스는 등각도, 회색 박스는 표제란 제안입니다. "
-        "편집 모드에서 이동·크기 조절·삭제하고, 박스 추가 모드에서 누락 영역을 그리세요. "
-        "치수 지시선이 투상도 밖으로 이어지면 별도의 '치수/주석 영역'을 겹쳐 그린 뒤 부모 투상도를 지정할 수 있습니다."
+        "도구를 하나 선택해 박스를 수정하세요. 파랑은 투상도, 주황은 등각도, 회색은 표제란입니다."
     )
     background, scale, canvas_width, canvas_height = scaled_background(
         st.session_state.image_bytes
@@ -2413,7 +2414,7 @@ elif st.session_state.stage == "레이아웃":
     with st.container(horizontal=True, vertical_alignment="center"):
         canvas_mode = st.segmented_control(
             "캔버스 도구",
-            ["편집", "일반 박스 추가", "표제 박스 추가"],
+            ["편집", "일반 박스 추가", "표제 박스 추가", "박스 삭제"],
             default="편집",
             key="canvas_mode",
         )
@@ -2427,44 +2428,54 @@ elif st.session_state.stage == "레이아웃":
             st.session_state.pending_canvas_signature = None
             st.session_state.table_revision += 1
             st.rerun()
-        if st.button("박스 색상 새로고침", icon=":material/palette:"):
-            st.session_state.canvas_revision += 1
-            st.rerun()
 
-    render_layout_canvas_editor(
-        background, scale, canvas_width, canvas_height, canvas_mode
-    )
-
-    image_format = (
-        Image.open(io.BytesIO(st.session_state.image_bytes)).format or "PNG"
-    ).lower()
-    if image_format == "jpg":
-        image_format = "jpeg"
-    delete_result = BOX_DELETE_COMPONENT(
-        key=f"box_delete_{st.session_state.image_id}_{st.session_state.canvas_revision}",
-        data={
-            "image_url": (
-                f"data:image/{image_format};base64,"
-                + base64.b64encode(st.session_state.image_bytes).decode("ascii")
-            ),
-            "width": st.session_state.image_size[0],
-            "height": st.session_state.image_size[1],
-            "layouts": [
-                {
-                    "id": item["id"],
-                    "type": item["type"],
-                    "bbox": item["bbox"],
-                    "color": CLASS_COLORS.get(item["type"], CLASS_COLORS["미분류"]),
-                }
-                for item in st.session_state.layouts
-            ],
-        },
-        on_deleted_id_change=lambda: None,
-    )
-    if delete_result.deleted_id:
+    if canvas_mode == "박스 삭제":
         commit_pending_layout_changes()
-        delete_layouts([str(delete_result.deleted_id)])
-        st.rerun()
+        st.info(
+            "지울 박스를 이미지에서 직접 클릭한 다음 휴지통 버튼을 누르세요.",
+            icon=":material/touch_app:",
+        )
+        image_format = (
+            Image.open(io.BytesIO(st.session_state.image_bytes)).format or "PNG"
+        ).lower()
+        if image_format == "jpg":
+            image_format = "jpeg"
+        delete_result = BOX_DELETE_COMPONENT(
+            key=f"box_delete_{st.session_state.image_id}_{st.session_state.canvas_revision}",
+            data={
+                "image_url": (
+                    f"data:image/{image_format};base64,"
+                    + base64.b64encode(st.session_state.image_bytes).decode("ascii")
+                ),
+                "width": st.session_state.image_size[0],
+                "height": st.session_state.image_size[1],
+                "layouts": [
+                    {
+                        "id": item["id"],
+                        "type": item["type"],
+                        "bbox": item["bbox"],
+                        "color": CLASS_COLORS.get(
+                            item["type"], CLASS_COLORS["미분류"]
+                        ),
+                    }
+                    for item in st.session_state.layouts
+                ],
+            },
+            on_deleted_id_change=lambda: None,
+        )
+        if delete_result.deleted_id:
+            delete_layouts([str(delete_result.deleted_id)])
+            st.rerun()
+    else:
+        tool_help = {
+            "편집": "박스를 드래그해 이동하거나 모서리를 잡아 크기를 조절하세요.",
+            "일반 박스 추가": "누락된 도면 영역을 드래그해 새 박스를 그리세요.",
+            "표제 박스 추가": "표제 영역을 드래그하세요. 회색 표제 박스로 추가됩니다.",
+        }
+        st.info(tool_help[canvas_mode], icon=":material/info:")
+        render_layout_canvas_editor(
+            background, scale, canvas_width, canvas_height, canvas_mode
+        )
 
     rows = []
     for item in st.session_state.layouts:
