@@ -1666,6 +1666,61 @@ def call_ollama_geometry_regions(
 
 
 @st.cache_data(max_entries=10, show_spinner=False)
+def detect_title_blocks(image: np.ndarray) -> list[list[int]]:
+    """Find separate table-like title blocks, preferring the lower drawing area."""
+    height, width = image.shape[:2]
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+
+    horizontal_kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT, (max(20, width // 80), 1)
+    )
+    vertical_kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT, (1, max(12, height // 100))
+    )
+    horizontal = cv2.morphologyEx(ink, cv2.MORPH_OPEN, horizontal_kernel)
+    vertical = cv2.morphologyEx(ink, cv2.MORPH_OPEN, vertical_kernel)
+    grid = cv2.bitwise_or(horizontal, vertical)
+    grid = cv2.morphologyEx(
+        grid,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(
+            cv2.MORPH_RECT, (max(5, width // 300), max(5, height // 300))
+        ),
+        iterations=2,
+    )
+
+    candidates: list[tuple[float, list[int]]] = []
+    contours, _ = cv2.findContours(grid, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        x, y, box_width, box_height = cv2.boundingRect(contour)
+        area = box_width * box_height
+        if (
+            box_width < width * 0.12
+            or box_height < height * 0.045
+            or area < width * height * 0.012
+            or y + box_height < height * 0.55
+            or box_width / max(box_height, 1) < 1.15
+        ):
+            continue
+        crop = grid[y : y + box_height, x : x + box_width]
+        line_density = float(np.count_nonzero(crop)) / max(area, 1)
+        if line_density < 0.025:
+            continue
+        bbox = [x, y, x + box_width, y + box_height]
+        candidates.append((line_density * area, bbox))
+
+    selected: list[list[int]] = []
+    for _score, bbox in sorted(candidates, key=lambda item: item[0], reverse=True):
+        if any(bbox_iou(bbox, existing) > 0.35 for existing in selected):
+            continue
+        selected.append(bbox)
+        if len(selected) == 4:
+            break
+    return sorted(selected, key=lambda bbox: (bbox[1], bbox[0]))
+
+
+@st.cache_data(max_entries=10, show_spinner=False)
 def detect_layouts(image_bytes: bytes) -> tuple[int, int, list[dict]]:
     buffer = np.frombuffer(image_bytes, dtype=np.uint8)
     image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
@@ -1694,22 +1749,24 @@ def detect_layouts(image_bytes: bytes) -> tuple[int, int, list[dict]]:
             }
         )
 
-    # Keep the title block as information instead of discarding it. The first
-    # detector only searches the drawing band, so this region is added as a
-    # broad editable proposal.
-    title_bbox = [int(width * 0.035), int(height * 0.79), int(width * 0.965), int(height * 0.97)]
-    layouts.append(
-        {
-            "id": f"layout_{len(layouts) + 1:02d}",
-            "type": "표제란",
-            "bbox": title_bbox,
-            "original_bbox": title_bbox,
-            "confidence": 0.72,
-            "source": "auto",
-            "confirmed": False,
-            "parent_id": None,
-        }
-    )
+    title_boxes = detect_title_blocks(image)
+    if not title_boxes:
+        title_boxes = [
+            [int(width * 0.035), int(height * 0.79), int(width * 0.965), int(height * 0.97)]
+        ]
+    for title_bbox in title_boxes:
+        layouts.append(
+            {
+                "id": f"layout_{len(layouts) + 1:02d}",
+                "type": "표제란",
+                "bbox": title_bbox,
+                "original_bbox": title_bbox,
+                "confidence": 0.82 if len(title_boxes) > 1 else 0.72,
+                "source": "auto",
+                "confirmed": False,
+                "parent_id": None,
+            }
+        )
     return width, height, layouts
 
 
@@ -1980,7 +2037,7 @@ def update_layouts_from_canvas(objects: list[dict], scale: float) -> None:
 
 def commit_pending_layout_changes() -> bool:
     pending = st.session_state.get("pending_canvas_drawing")
-    if not pending or not pending.get("objects"):
+    if pending is None or "objects" not in pending:
         return False
     stored_scale = pending.get("scale")
     if stored_scale is None:
@@ -2080,7 +2137,7 @@ def render_layout_canvas_editor(
             for obj in canvas_result.json_data["objects"]
             if obj.get("type") == "rect"
         ]
-        if canvas_objects and canvas_objects_have_changes(canvas_objects, scale):
+        if canvas_objects_have_changes(canvas_objects, scale):
             new_signature = canvas_objects_signature(canvas_objects, scale)
             if new_signature != st.session_state.pending_canvas_signature:
                 st.session_state.pending_canvas_drawing = {
@@ -2129,6 +2186,32 @@ def apply_table_edits(frame: pd.DataFrame) -> None:
         item["confirmed"] = bool(row["confirmed"])
         parent_id = row.get("parent_id")
         item["parent_id"] = None if pd.isna(parent_id) or not parent_id else parent_id
+
+
+def delete_layouts(layout_ids: list[str]) -> None:
+    """Delete layouts and clear results that depend on their geometry."""
+    deleted = set(layout_ids)
+    if not deleted:
+        return
+    st.session_state.layouts = [
+        item for item in st.session_state.layouts if item["id"] not in deleted
+    ]
+    for layout_id in deleted:
+        st.session_state.ocr_results.pop(layout_id, None)
+    st.session_state.ocr_completed = [
+        layout_id
+        for layout_id in st.session_state.ocr_completed
+        if layout_id not in deleted
+    ]
+    st.session_state.relation_result = None
+    st.session_state.dxf_bytes = None
+    st.session_state.dxf_preview = None
+    st.session_state.dxf_stats = None
+    st.session_state.geometry_regions = {}
+    st.session_state.pending_canvas_drawing = None
+    st.session_state.pending_canvas_signature = None
+    st.session_state.canvas_revision += 1
+    st.session_state.table_revision += 1
 
 
 st.set_page_config(
@@ -2252,6 +2335,32 @@ elif st.session_state.stage == "레이아웃":
     render_layout_canvas_editor(
         background, scale, canvas_width, canvas_height, canvas_mode
     )
+
+    with st.container(border=True):
+        st.caption("지울 박스를 선택하세요. 여러 개를 한 번에 삭제할 수 있습니다.")
+        delete_ids = st.multiselect(
+            "삭제할 박스",
+            options=[item["id"] for item in st.session_state.layouts],
+            format_func=lambda layout_id: next(
+                (
+                    f"{item['id']} · {item['type']}"
+                    for item in st.session_state.layouts
+                    if item["id"] == layout_id
+                ),
+                layout_id,
+            ),
+            key=f"delete_layouts_{st.session_state.table_revision}",
+            placeholder="박스를 선택하세요",
+        )
+        if st.button(
+            "선택한 박스 삭제",
+            icon=":material/delete:",
+            disabled=not delete_ids,
+            key=f"delete_layouts_button_{st.session_state.table_revision}",
+        ):
+            commit_pending_layout_changes()
+            delete_layouts(delete_ids)
+            st.rerun()
 
     rows = []
     for item in st.session_state.layouts:
