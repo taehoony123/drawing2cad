@@ -2313,6 +2313,16 @@ def delete_layouts(layout_ids: list[str]) -> None:
     st.session_state.table_revision += 1
 
 
+def delete_layout_from_component(component_key: str) -> None:
+    """Handle a direct-selection delete before the app body reruns."""
+    component_state = st.session_state.get(component_key)
+    layout_id = getattr(component_state, "deleted_id", None)
+    if layout_id and any(
+        item["id"] == str(layout_id) for item in st.session_state.layouts
+    ):
+        delete_layouts([str(layout_id)])
+
+
 st.set_page_config(
     page_title="Drawing2CAD studio",
     page_icon=":material/architecture:",
@@ -2440,8 +2450,11 @@ elif st.session_state.stage == "레이아웃":
         ).lower()
         if image_format == "jpg":
             image_format = "jpeg"
-        delete_result = BOX_DELETE_COMPONENT(
-            key=f"box_delete_{st.session_state.image_id}_{st.session_state.canvas_revision}",
+        delete_component_key = (
+            f"box_delete_{st.session_state.image_id}_{st.session_state.canvas_revision}"
+        )
+        BOX_DELETE_COMPONENT(
+            key=delete_component_key,
             data={
                 "image_url": (
                     f"data:image/{image_format};base64,"
@@ -2461,11 +2474,10 @@ elif st.session_state.stage == "레이아웃":
                     for item in st.session_state.layouts
                 ],
             },
-            on_deleted_id_change=lambda: None,
+            on_deleted_id_change=lambda: delete_layout_from_component(
+                delete_component_key
+            ),
         )
-        if delete_result.deleted_id:
-            delete_layouts([str(delete_result.deleted_id)])
-            st.rerun()
     else:
         tool_help = {
             "편집": "박스를 드래그해 이동하거나 모서리를 잡아 크기를 조절하세요.",
@@ -2494,7 +2506,12 @@ elif st.session_state.stage == "레이아웃":
                 "height": y2 - y1,
             }
         )
-    if rows:
+    show_layout_details = st.toggle(
+        "영역 종류·좌표 상세 설정",
+        value=False,
+        help="영역 종류, 부모 영역, 좌표를 직접 확인하거나 수정할 때만 여세요.",
+    )
+    if rows and show_layout_details:
         edited = st.data_editor(
             pd.DataFrame(rows),
             width="stretch",
@@ -2522,7 +2539,7 @@ elif st.session_state.stage == "레이아웃":
             ),
         )
         apply_table_edits(edited)
-    else:
+    elif not rows:
         st.warning(
             "검출된 영역이 없습니다. 자동 검출을 다시 실행하거나 박스 추가 도구로 영역을 그려주세요.",
             icon=":material/warning:",
