@@ -43,6 +43,95 @@ if not hasattr(legacy_streamlit_image, "image_to_url"):
     legacy_streamlit_image.image_to_url = _legacy_image_to_url
 
 
+BOX_DELETE_HTML = """
+<div class="box-delete-toolbar">
+  <span id="selection-label">이미지에서 지울 박스를 클릭하세요.</span>
+  <button id="delete-button" type="button" disabled>🗑 선택 박스 삭제</button>
+</div>
+<div id="drawing-wrap"><svg id="drawing-svg" role="img"></svg></div>
+"""
+
+BOX_DELETE_CSS = """
+.box-delete-toolbar { display:flex; align-items:center; justify-content:space-between;
+  gap:12px; margin-bottom:8px; color:var(--st-text-color); font-size:14px; }
+#delete-button { border:1px solid #DC2626; border-radius:8px; padding:7px 12px;
+  background:#DC2626; color:white; font-weight:700; cursor:pointer; }
+#delete-button:disabled { opacity:.4; cursor:not-allowed; }
+#drawing-wrap { width:100%; overflow:hidden; border:1px solid rgba(100,116,139,.35);
+  border-radius:8px; background:white; }
+#drawing-svg { display:block; width:100%; height:auto; touch-action:manipulation; }
+.layout-box { cursor:pointer; vector-effect:non-scaling-stroke; }
+.layout-box:hover { stroke-width:5; }
+.layout-box.selected { stroke:#EF4444 !important; stroke-width:6; stroke-dasharray:10 6; }
+"""
+
+BOX_DELETE_JS = """
+export default function (component) {
+  const { data, parentElement, setTriggerValue } = component
+  const svg = parentElement.querySelector("#drawing-svg")
+  const button = parentElement.querySelector("#delete-button")
+  const label = parentElement.querySelector("#selection-label")
+  if (!svg || !button || !label) return
+
+  const ns = "http://www.w3.org/2000/svg"
+  const width = data.width || 1
+  const height = data.height || 1
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`)
+  svg.replaceChildren()
+
+  const image = document.createElementNS(ns, "image")
+  image.setAttribute("href", data.image_url)
+  image.setAttribute("width", width)
+  image.setAttribute("height", height)
+  svg.appendChild(image)
+
+  let selectedId = null
+  const layouts = [...(data.layouts || [])].sort((a, b) => {
+    const aa = (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1])
+    const ba = (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1])
+    return ba - aa
+  })
+  layouts.forEach((layout) => {
+    const [x1, y1, x2, y2] = layout.bbox
+    const rect = document.createElementNS(ns, "rect")
+    rect.setAttribute("x", x1)
+    rect.setAttribute("y", y1)
+    rect.setAttribute("width", Math.max(1, x2 - x1))
+    rect.setAttribute("height", Math.max(1, y2 - y1))
+    rect.setAttribute("fill", `${layout.color}18`)
+    rect.setAttribute("stroke", layout.color)
+    rect.setAttribute("stroke-width", "3")
+    rect.setAttribute("class", "layout-box")
+    rect.onclick = (event) => {
+      event.stopPropagation()
+      svg.querySelectorAll(".layout-box").forEach((item) => item.classList.remove("selected"))
+      rect.classList.add("selected")
+      selectedId = layout.id
+      label.textContent = `${layout.id} · ${layout.type}`
+      button.disabled = false
+    }
+    svg.appendChild(rect)
+  })
+  svg.onclick = () => {
+    svg.querySelectorAll(".layout-box").forEach((item) => item.classList.remove("selected"))
+    selectedId = null
+    label.textContent = "이미지에서 지울 박스를 클릭하세요."
+    button.disabled = true
+  }
+  button.onclick = () => {
+    if (selectedId) setTriggerValue("deleted_id", selectedId)
+  }
+}
+"""
+
+BOX_DELETE_COMPONENT = st.components.v2.component(
+    "drawing_box_delete",
+    html=BOX_DELETE_HTML,
+    css=BOX_DELETE_CSS,
+    js=BOX_DELETE_JS,
+)
+
+
 ROOT = Path(__file__).parent
 # Models downloaded by a Codex sandbox process can carry an ACL that the
 # user's VS Code/Streamlit process cannot read. Use a separate cache that is
@@ -2346,31 +2435,36 @@ elif st.session_state.stage == "레이아웃":
         background, scale, canvas_width, canvas_height, canvas_mode
     )
 
-    with st.container(horizontal=True, vertical_alignment="bottom"):
-        delete_id = st.selectbox(
-            "삭제할 박스 선택",
-            options=[None] + [item["id"] for item in st.session_state.layouts],
-            format_func=lambda layout_id: "박스를 선택하세요" if layout_id is None else next(
-                (
-                    f"{item['id']} · {item['type']}"
-                    for item in st.session_state.layouts
-                    if item["id"] == layout_id
-                ),
-                layout_id,
+    image_format = (
+        Image.open(io.BytesIO(st.session_state.image_bytes)).format or "PNG"
+    ).lower()
+    if image_format == "jpg":
+        image_format = "jpeg"
+    delete_result = BOX_DELETE_COMPONENT(
+        key=f"box_delete_{st.session_state.image_id}_{st.session_state.canvas_revision}",
+        data={
+            "image_url": (
+                f"data:image/{image_format};base64,"
+                + base64.b64encode(st.session_state.image_bytes).decode("ascii")
             ),
-            key=f"delete_layout_{st.session_state.table_revision}",
-            width="stretch",
-        )
-        if st.button(
-            "삭제",
-            icon=":material/delete:",
-            disabled=delete_id is None,
-            key=f"delete_layout_button_{st.session_state.table_revision}",
-            help="선택한 박스를 삭제합니다.",
-        ):
-            commit_pending_layout_changes()
-            delete_layouts([delete_id])
-            st.rerun()
+            "width": st.session_state.image_size[0],
+            "height": st.session_state.image_size[1],
+            "layouts": [
+                {
+                    "id": item["id"],
+                    "type": item["type"],
+                    "bbox": item["bbox"],
+                    "color": CLASS_COLORS.get(item["type"], CLASS_COLORS["미분류"]),
+                }
+                for item in st.session_state.layouts
+            ],
+        },
+        on_deleted_id_change=lambda: None,
+    )
+    if delete_result.deleted_id:
+        commit_pending_layout_changes()
+        delete_layouts([str(delete_result.deleted_id)])
+        st.rerun()
 
     rows = []
     for item in st.session_state.layouts:
