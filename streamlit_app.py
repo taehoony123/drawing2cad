@@ -1930,7 +1930,9 @@ def bbox_iou(first: list[int], second: list[int]) -> float:
     return intersection / union if union else 0.0
 
 
-def update_layouts_from_canvas(objects: list[dict], scale: float) -> None:
+def update_layouts_from_canvas(
+    objects: list[dict], scale: float, new_layout_type: str = "미분류"
+) -> None:
     old_by_id = {item["id"]: item for item in st.session_state.layouts}
     updated = []
     used_old_ids: set[str] = set()
@@ -1995,7 +1997,7 @@ def update_layouts_from_canvas(objects: list[dict], scale: float) -> None:
         else:
             original = bbox
             source = "manual"
-            layout_type = "미분류"
+            layout_type = new_layout_type
             confidence = None
             confirmed = False
             parent_id = None
@@ -2044,7 +2046,9 @@ def commit_pending_layout_changes() -> bool:
         image_width = st.session_state.image_size[0]
         stored_scale = min(1.0, 1120 / image_width)
     scale = float(stored_scale)
-    update_layouts_from_canvas(pending["objects"], scale)
+    update_layouts_from_canvas(
+        pending["objects"], scale, pending.get("new_layout_type", "미분류")
+    )
     st.session_state.pending_canvas_drawing = None
     st.session_state.pending_canvas_signature = None
     st.session_state.canvas_revision += 1
@@ -2117,10 +2121,12 @@ def render_layout_canvas_editor(
     # initialDrawing after every mouse-up makes the legacy canvas redraw and
     # visibly flash. The live edit remains inside Fabric.js until Save.
     canvas_initial = initial_drawing(st.session_state.layouts, scale)
+    new_layout_type = "표제란" if canvas_mode == "표제 박스 추가" else "미분류"
+    drawing_color = CLASS_COLORS[new_layout_type]
     canvas_result = st_canvas(
-        fill_color="#DC262618",
+        fill_color=drawing_color + "18",
         stroke_width=3,
-        stroke_color=CLASS_COLORS["미분류"],
+        stroke_color=drawing_color,
         background_image=background,
         update_streamlit=True,
         height=canvas_height,
@@ -2144,6 +2150,7 @@ def render_layout_canvas_editor(
                     "version": canvas_result.json_data.get("version", "4.4.0"),
                     "objects": canvas_objects,
                     "scale": scale,
+                    "new_layout_type": new_layout_type,
                 }
                 st.session_state.pending_canvas_signature = new_signature
 
@@ -2316,7 +2323,10 @@ elif st.session_state.stage == "레이아웃":
 
     with st.container(horizontal=True, vertical_alignment="center"):
         canvas_mode = st.segmented_control(
-            "캔버스 도구", ["편집", "박스 추가"], default="편집", key="canvas_mode"
+            "캔버스 도구",
+            ["편집", "일반 박스 추가", "표제 박스 추가"],
+            default="편집",
+            key="canvas_mode",
         )
         if st.button("자동 검출 다시 실행", icon=":material/refresh:"):
             st.cache_data.clear()
@@ -2336,12 +2346,11 @@ elif st.session_state.stage == "레이아웃":
         background, scale, canvas_width, canvas_height, canvas_mode
     )
 
-    with st.container(border=True):
-        st.caption("지울 박스를 선택하세요. 여러 개를 한 번에 삭제할 수 있습니다.")
-        delete_ids = st.multiselect(
-            "삭제할 박스",
-            options=[item["id"] for item in st.session_state.layouts],
-            format_func=lambda layout_id: next(
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        delete_id = st.selectbox(
+            "삭제할 박스 선택",
+            options=[None] + [item["id"] for item in st.session_state.layouts],
+            format_func=lambda layout_id: "박스를 선택하세요" if layout_id is None else next(
                 (
                     f"{item['id']} · {item['type']}"
                     for item in st.session_state.layouts
@@ -2349,17 +2358,18 @@ elif st.session_state.stage == "레이아웃":
                 ),
                 layout_id,
             ),
-            key=f"delete_layouts_{st.session_state.table_revision}",
-            placeholder="박스를 선택하세요",
+            key=f"delete_layout_{st.session_state.table_revision}",
+            width="stretch",
         )
         if st.button(
-            "선택한 박스 삭제",
+            "삭제",
             icon=":material/delete:",
-            disabled=not delete_ids,
-            key=f"delete_layouts_button_{st.session_state.table_revision}",
+            disabled=delete_id is None,
+            key=f"delete_layout_button_{st.session_state.table_revision}",
+            help="선택한 박스를 삭제합니다.",
         ):
             commit_pending_layout_changes()
-            delete_layouts(delete_ids)
+            delete_layouts([delete_id])
             st.rerun()
 
     rows = []
